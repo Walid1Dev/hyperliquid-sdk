@@ -4,7 +4,8 @@
  * Run this with: npx ts-node examples/node-example.ts
  */
 
-import { HyperliquidClient, PriceData, OrderBook, Trade } from "../src";
+import { HyperliquidClient } from "../dist/index.mjs";
+import type { PriceData, OrderBook, Trade } from "../dist/index.mjs";
 
 async function main() {
   console.log("Hyperliquid SDK - Node.js Example\n");

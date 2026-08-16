@@ -5,17 +5,16 @@ Real-time Hyperliquid market data SDK for Node.js and browsers.
 [![npm version](https://img.shields.io/npm/v/@nylium/hyperliquid-sdk.svg)](https://www.npmjs.com/package/@nylium/hyperliquid-sdk)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-## Features
-
+- ⚡ **100% Serverless** - Direct connection to Hyperliquid, zero backend proxy needed
 - 🚀 **Real-time data** via WebSocket
-- 💰 **Price feeds** for all Hyperliquid assets
-- 📖 **Order book** depth updates
-- 📊 **Trade stream** with batching
-- 👤 **User data** (positions, orders, fills)
+- 💰 **Price feeds** for all Hyperliquid assets (enriched with 24h vol, change %, funding rates)
+- 📖 **Order book** depth updates with automatic spread and mid-price math
+- 📊 **Trade stream** formatted and typed
+- 👤 **User data** (positions, open orders, equity balance)
 - 📈 **Candle data** for charts
-- 🔄 **Auto-reconnection** with exponential backoff
+- 🔄 **Auto-reconnection & Sub-Hydration** (remembers active streams)
 - 📦 **TypeScript** with full type definitions
-- 🌐 **Works in Node.js and browsers**
+- 🌐 **Works in Node.js, Browsers, Next.js, Bun, and Deno**
 
 ## Installation
 
@@ -69,12 +68,12 @@ const testnetClient = new HyperliquidClient({ network: 'testnet' });
 
 // Full options
 const client = new HyperliquidClient({
-  network: 'mainnet',             // 'mainnet' or 'testnet'
-  url: 'wss://api.nylium.xyz',    // Override server URL
-  autoReconnect: true,             // Auto-reconnect on disconnect
-  reconnectDelay: 1000,            // Initial reconnect delay (ms)
-  maxReconnectAttempts: 10,        // Max reconnection attempts
-  debug: false                     // Enable debug logging
+  network: 'mainnet',                      // 'mainnet' or 'testnet'
+  url: 'wss://api.hyperliquid.xyz/ws',    // Optional custom WebSocket endpoint override
+  autoReconnect: true,                      // Auto-reconnect on disconnect
+  reconnectDelay: 1000,                     // Initial reconnect delay (ms)
+  maxReconnectAttempts: 10,                 // Max reconnection attempts
+  debug: false                              // Enable debug logging
 });
 
 // Check network

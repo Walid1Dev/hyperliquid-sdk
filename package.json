@@ -19,9 +19,10 @@
   "scripts": {
     "build": "tsup src/index.ts --format cjs,esm --dts --clean",
     "dev": "tsup src/index.ts --format cjs,esm --dts --watch",
+    "dev:example": "ts-node examples/node-example.ts",
     "test": "vitest run",
     "test:watch": "vitest",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "pnpm build"
   },
   "keywords": [
     "hyperliquid",
@@ -33,6 +34,7 @@
     "orderbook",
     "prices",
     "sdk",
+    "serverless",
     "nylium"
   ],
   "author": "Walid1Dev",
@@ -46,9 +48,11 @@
     "url": "https://github.com/Walid1Dev/hyperliquid-sdk/issues"
   },
   "dependencies": {
-    "socket.io-client": "^4.7.2"
+    "ws": "^8.18.0"
   },
   "devDependencies": {
+    "@types/ws": "^8.5.10",
+    "ts-node": "^10.9.2",
     "tsup": "^8.0.1",
     "typescript": "^5.3.3",
     "vitest": "^1.1.0"

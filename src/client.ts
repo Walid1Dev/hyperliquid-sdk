@@ -1,15 +1,13 @@
-import { io, Socket } from "socket.io-client";
+import WebSocket from "ws";
 import {
   ClientOptions,
   ConnectionState,
   Network,
   PriceData,
   OrderBook,
+  OrderBookLevel,
   Trade,
   Position,
-  OpenOrder,
-  OrderHistory,
-  UserFunding,
   Candle,
 } from "./types";
 
@@ -17,13 +15,15 @@ import {
 // NETWORK CONFIGURATION
 // ═══════════════════════════════════════════════════════════════════════════
 
-/**
- * Default server URLs for each network
- * Users can override with custom URL in options
- */
-const NETWORK_URLS: Record<Network, string> = {
-  mainnet: "wss://api.nylium.xyz",
-  testnet: "wss://testnet.api.nylium.xyz",
+const NETWORK_CONFIGS: Record<Network, { wsUrl: string; apiUrl: string }> = {
+  mainnet: {
+    wsUrl: "wss://api.hyperliquid.xyz/ws",
+    apiUrl: "https://api.hyperliquid.xyz",
+  },
+  testnet: {
+    wsUrl: "wss://api.hyperliquid-testnet.xyz/ws",
+    apiUrl: "https://api.hyperliquid-testnet.xyz",
+  },
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -32,7 +32,8 @@ const NETWORK_URLS: Record<Network, string> = {
 
 interface InternalOptions {
   network: Network;
-  url: string;
+  wsUrl: string;
+  apiUrl: string;
   autoReconnect: boolean;
   reconnectDelay: number;
   maxReconnectAttempts: number;
@@ -41,12 +42,40 @@ interface InternalOptions {
 
 const DEFAULT_NETWORK: Network = "mainnet";
 
+// Helper for cross-environment WebSocket creation
+function createWebSocket(url: string): any {
+  if (typeof globalThis !== "undefined" && (globalThis as any).WebSocket) {
+    return new (globalThis as any).WebSocket(url);
+  }
+  return new WebSocket(url);
+}
+
+// Helper function for POST queries to Hyperliquid Info REST API
+async function fetchInfoApi(apiUrl: string, body: object): Promise<any> {
+  const response = await fetch(`${apiUrl}/info`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+  }
+
+  return await response.json();
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // HYPERLIQUID CLIENT
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * HyperliquidClient - Real-time market data client for Hyperliquid
+ * HyperliquidClient - Real-time serverless market data client for Hyperliquid
+ *
+ * Connects directly to official Hyperliquid WebSocket & REST APIs.
  *
  * @example
  * ```typescript
@@ -55,11 +84,8 @@ const DEFAULT_NETWORK: Network = "mainnet";
  * // Mainnet (default)
  * const client = new HyperliquidClient();
  *
- * // Testnet
- * const testnetClient = new HyperliquidClient({ network: 'testnet' });
- *
  * client.on('connected', () => {
- *   console.log('Connected!');
+ *   console.log('Connected directly to Hyperliquid!');
  *   client.subscribePrices();
  * });
  *
@@ -71,30 +97,52 @@ const DEFAULT_NETWORK: Network = "mainnet";
  * ```
  */
 export class HyperliquidClient {
-  private socket: Socket | null = null;
+  private socket: any = null;
   private options: InternalOptions;
   private state: ConnectionState = "disconnected";
   private reconnectAttempts = 0;
-  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: any = null;
+  private pingInterval: any = null;
+  private metadataTimer: any = null;
   private authenticatedWallet: string | null = null;
+  private clientId: string;
+
+  // In-memory enriched data caches
+  private prices = new Map<string, PriceData>();
+  private spotTokens = new Map<number, { name: string; szDecimals: number }>();
+  private assetTypes = new Map<string, "perp" | "spot">();
+  private orderBooks = new Map<string, OrderBook>();
+  private trades = new Map<string, Trade[]>();
+
+  // Subscription state (for automatic re-hydration on reconnect)
+  private activeSubscriptions = {
+    allPrices: false,
+    singlePrices: new Set<string>(),
+    orderBooks: new Set<string>(),
+    trades: new Set<string>(),
+    candles: new Map<string, string>(), // asset -> interval
+    userEvents: false,
+  };
 
   // Event handlers
   private eventHandlers = new Map<string, Set<(...args: any[]) => void>>();
 
   constructor(options?: ClientOptions) {
     const network = options?.network || DEFAULT_NETWORK;
-    const url = options?.url || NETWORK_URLS[network];
-    
+    const defaultConfig = NETWORK_CONFIGS[network];
+
     this.options = {
       network,
-      url,
+      wsUrl: options?.url || defaultConfig.wsUrl,
+      apiUrl: defaultConfig.apiUrl,
       autoReconnect: options?.autoReconnect ?? true,
       reconnectDelay: options?.reconnectDelay ?? 1000,
       maxReconnectAttempts: options?.maxReconnectAttempts ?? 10,
       debug: options?.debug ?? false,
     };
-    
-    this.log(`Initialized for ${network} at ${url}`);
+
+    this.clientId = `hl-${Math.random().toString(36).substring(2, 9)}`;
+    this.log(`Initialized direct client for ${network} at ${this.options.wsUrl}`);
   }
 
   /**
@@ -104,12 +152,12 @@ export class HyperliquidClient {
     return this.options.network;
   }
 
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
   // CONNECTION METHODS
-  // ═════════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
-   * Connect to the Nylium data server
+   * Connect directly to Hyperliquid WebSocket
    */
   async connect(): Promise<void> {
     if (this.state === "connected" || this.state === "connecting") {
@@ -117,47 +165,82 @@ export class HyperliquidClient {
     }
 
     this.setState("connecting");
-    this.log("Connecting to", this.options.url);
+    this.log("Connecting directly to", this.options.wsUrl);
+
+    // Initial metadata fetch to enrich prices before WS messages stream in
+    await this.fetchMetadata().catch((err) => {
+      this.log("Initial metadata fetch warning:", err.message);
+    });
 
     return new Promise((resolve, reject) => {
-      this.socket = io(this.options.url, {
-        transports: ["websocket"],
-        reconnection: false, // We handle reconnection ourselves
-      });
+      try {
+        this.socket = createWebSocket(this.options.wsUrl);
+      } catch (err: any) {
+        this.handleConnectionError(err);
+        return reject(err);
+      }
 
-      this.socket.on("connected", (data: { clientId: string }) => {
+      const onOpen = () => {
         this.setState("connected");
         this.reconnectAttempts = 0;
-        this.log("Connected with client ID:", data.clientId);
-        this.emit("connected", data);
+        this.log("Connected with client ID:", this.clientId);
+
+        // Start ping keep-alive every 30s
+        this.startPingInterval();
+
+        // Start periodic metadata refresh every 30s
+        this.startMetadataRefresh();
+
+        // Re-hydrate existing active subscriptions
+        this.rehydrateSubscriptions();
+
+        this.emit("connected", { clientId: this.clientId, timestamp: Date.now() });
         resolve();
-      });
+      };
 
-      this.socket.on("connect_error", (error: Error) => {
-        this.log("Connection error:", error.message);
-        this.handleConnectionError(error);
+      const onError = (error: any) => {
+        const errObj = error?.error || error || new Error("WebSocket error");
+        this.log("WebSocket connection error:", errObj.message || errObj);
         if (this.state === "connecting") {
-          reject(error);
+          reject(errObj);
         }
-      });
+        this.handleConnectionError(errObj);
+      };
 
-      this.socket.on("disconnect", (reason: string) => {
-        this.log("Disconnected:", reason);
+      const onClose = (event: any) => {
+        const reason = event?.reason || `Code ${event?.code || "unknown"}`;
+        this.log("WebSocket closed:", reason);
+        this.stopPingInterval();
+        this.stopMetadataRefresh();
         this.handleDisconnect(reason);
-      });
+      };
 
-      this.socket.on("error", (error: { code: string; message: string }) => {
-        this.log("Server error:", error);
-        this.emit("error", error);
-      });
+      const onMessage = (data: any) => {
+        try {
+          const rawText = typeof data.data === "string" ? data.data : data.toString();
+          const message = JSON.parse(rawText);
+          this.handleWsMessage(message);
+        } catch (err: any) {
+          this.log("Failed to parse WS message:", err.message);
+        }
+      };
 
-      // Set up data listeners
-      this.setupDataListeners();
+      if (typeof this.socket.addEventListener === "function") {
+        this.socket.addEventListener("open", onOpen);
+        this.socket.addEventListener("error", onError);
+        this.socket.addEventListener("close", onClose);
+        this.socket.addEventListener("message", onMessage);
+      } else {
+        this.socket.on("open", onOpen);
+        this.socket.on("error", onError);
+        this.socket.on("close", onClose);
+        this.socket.on("message", onMessage);
+      }
     });
   }
 
   /**
-   * Disconnect from the server
+   * Disconnect from Hyperliquid
    */
   disconnect(): void {
     if (this.reconnectTimer) {
@@ -165,8 +248,15 @@ export class HyperliquidClient {
       this.reconnectTimer = null;
     }
 
+    this.stopPingInterval();
+    this.stopMetadataRefresh();
+
     if (this.socket) {
-      this.socket.disconnect();
+      try {
+        this.socket.close();
+      } catch {
+        // Ignore close errors
+      }
       this.socket = null;
     }
 
@@ -189,9 +279,9 @@ export class HyperliquidClient {
     return this.state === "connected";
   }
 
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
   // PRICE SUBSCRIPTIONS
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
    * Subscribe to all prices or a specific asset
@@ -199,22 +289,50 @@ export class HyperliquidClient {
    */
   subscribePrices(asset?: string): void {
     this.ensureConnected();
-    this.socket!.emit("subscribe:price", asset ? { asset } : {});
-    this.log("Subscribed to prices:", asset || "all");
+
+    if (!asset) {
+      this.activeSubscriptions.allPrices = true;
+      this.sendWs({
+        method: "subscribe",
+        subscription: { type: "allMids" },
+      });
+      this.log("Subscribed to all prices");
+
+      if (this.prices.size > 0) {
+        this.emit("prices", Array.from(this.prices.values()));
+      }
+    } else {
+      this.activeSubscriptions.singlePrices.add(asset);
+      this.activeSubscriptions.allPrices = true; // allMids provides asset prices
+      this.sendWs({
+        method: "subscribe",
+        subscription: { type: "allMids" },
+      });
+      this.log("Subscribed to price for:", asset);
+
+      const existing = this.prices.get(asset);
+      if (existing) {
+        this.emit("price", existing);
+      }
+    }
   }
 
   /**
    * Get prices for specific assets (one-time request)
    * @param assets - Array of asset symbols
    */
-  getPrices(assets: string[]): void {
-    this.ensureConnected();
-    this.socket!.emit("get:prices", { assets });
+  getPrices(assets: string[]): PriceData[] {
+    const result: PriceData[] = [];
+    assets.forEach((a) => {
+      const p = this.prices.get(a);
+      if (p) result.push(p);
+    });
+    return result;
   }
 
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
   // ORDER BOOK SUBSCRIPTIONS
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
    * Subscribe to order book updates for an asset
@@ -222,13 +340,24 @@ export class HyperliquidClient {
    */
   subscribeOrderBook(asset: string): void {
     this.ensureConnected();
-    this.socket!.emit("subscribe:orderbook", { asset });
+    this.activeSubscriptions.orderBooks.add(asset);
+
+    this.sendWs({
+      method: "subscribe",
+      subscription: { type: "l2Book", coin: asset },
+    });
+
     this.log("Subscribed to order book:", asset);
+
+    const existing = this.orderBooks.get(asset);
+    if (existing) {
+      this.emit("orderbook", existing);
+    }
   }
 
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
   // TRADE SUBSCRIPTIONS
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
    * Subscribe to trade stream for an asset
@@ -236,94 +365,89 @@ export class HyperliquidClient {
    */
   subscribeTrades(asset: string): void {
     this.ensureConnected();
-    this.socket!.emit("subscribe:trades", { asset });
+    this.activeSubscriptions.trades.add(asset);
+
+    this.sendWs({
+      method: "subscribe",
+      subscription: { type: "trades", coin: asset },
+    });
+
     this.log("Subscribed to trades:", asset);
+
+    const existing = this.trades.get(asset) || [];
+    if (existing.length > 0) {
+      this.emit("trades", { asset, trades: existing });
+    }
   }
 
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
   // CANDLE SUBSCRIPTIONS
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
    * Subscribe to candle updates for an asset
    * @param asset - Asset symbol (e.g., "BTC")
    * @param interval - Candle interval (e.g., "1m", "5m", "1h", "1d")
    */
-  subscribeCandles(asset: string, interval: string): void {
+  subscribeCandles(asset: string, interval: string = "1h"): void {
     this.ensureConnected();
-    this.socket!.emit("subscribe:candle", { coin: asset, interval });
+    this.activeSubscriptions.candles.set(asset, interval);
+
+    this.sendWs({
+      method: "subscribe",
+      subscription: { type: "candle", coin: asset, interval },
+    });
+
     this.log("Subscribed to candles:", asset, interval);
   }
 
-  // ═══════════════════════════════════════════════════════════════════════
-  // FULL ASSET SUBSCRIPTION (CONVENIENCE METHOD)
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
+  // CONVENIENCE METHOD
+  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
    * Subscribe to ALL data streams for a single asset.
-   * This is a convenience method that subscribes to:
-   * - Price updates
-   * - Order book (L2)
-   * - Trade stream
-   * - Candle data (1h interval by default)
-   * 
-   * Perfect for building a terminal trading view with one call.
-   * 
-   * @param asset - Asset symbol (e.g., "BTC", "ETH", or "@123" for spot by index)
-   * @param candleInterval - Candle interval (default: "1h")
-   * @example
-   * ```typescript
-   * // Subscribe to everything for BTC
-   * client.subscribeAsset('BTC');
-   * 
-   * // Listen to all data
-   * client.on('prices', (prices) => { ... });
-   * client.on('orderbook', (ob) => { ... });
-   * client.on('trades', (trades) => { ... });
-   * client.on('candle', (candle) => { ... });
-   * ```
+   * Convenient one-liner for trading terminals.
    */
   subscribeAsset(asset: string, candleInterval: string = "1h"): void {
     this.ensureConnected();
-    
     this.log(`Subscribing to all data for ${asset}...`);
-    
-    // Subscribe to price for this asset
+
     this.subscribePrices(asset);
-    
-    // Subscribe to order book
     this.subscribeOrderBook(asset);
-    
-    // Subscribe to trades
     this.subscribeTrades(asset);
-    
-    // Subscribe to candles
     this.subscribeCandles(asset, candleInterval);
-    
-    this.log(`Subscribed to all data for ${asset}`);
+
     this.emit("asset:subscribed", { asset, candleInterval });
   }
 
   /**
    * Unsubscribe from all data streams for a single asset
-   * @param asset - Asset symbol to unsubscribe from
    */
   unsubscribeAsset(asset: string): void {
     this.ensureConnected();
-    
-    // Unsubscribe from all rooms for this asset
-    this.socket!.emit("unsubscribe", { room: `price:${asset}` });
-    this.socket!.emit("unsubscribe", { room: `orderbook:${asset}` });
-    this.socket!.emit("unsubscribe", { room: `trades:${asset}` });
-    this.socket!.emit("unsubscribe", { room: `candle:${asset}:1h` });
-    
+
+    this.activeSubscriptions.singlePrices.delete(asset);
+    this.activeSubscriptions.orderBooks.delete(asset);
+    this.activeSubscriptions.trades.delete(asset);
+    this.activeSubscriptions.candles.delete(asset);
+
+    this.sendWs({
+      method: "unsubscribe",
+      subscription: { type: "l2Book", coin: asset },
+    });
+    this.sendWs({
+      method: "unsubscribe",
+      subscription: { type: "trades", coin: asset },
+    });
+
     this.log(`Unsubscribed from all data for ${asset}`);
     this.emit("asset:unsubscribed", { asset });
   }
 
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
   // USER DATA (AUTHENTICATED)
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
    * Authenticate with a wallet address to receive user-specific data
@@ -331,27 +455,25 @@ export class HyperliquidClient {
    */
   async authenticate(wallet: string): Promise<void> {
     this.ensureConnected();
+    this.authenticatedWallet = wallet.toLowerCase();
+    this.activeSubscriptions.userEvents = true;
 
-    return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error("Authentication timeout"));
-      }, 10000);
-
-      this.socket!.once("authenticated", (data: { wallet: string }) => {
-        clearTimeout(timeout);
-        this.authenticatedWallet = data.wallet;
-        this.log("Authenticated as:", data.wallet);
-        this.emit("authenticated", data);
-        resolve();
-      });
-
-      this.socket!.once("auth:error", (error: { message: string }) => {
-        clearTimeout(timeout);
-        reject(new Error(error.message));
-      });
-
-      this.socket!.emit("authenticate", { wallet });
+    // Subscribe to user events & webData2
+    this.sendWs({
+      method: "subscribe",
+      subscription: { type: "userEvents", user: this.authenticatedWallet },
     });
+
+    this.sendWs({
+      method: "subscribe",
+      subscription: { type: "webData2", user: this.authenticatedWallet },
+    });
+
+    // Fetch initial clearinghouse user state via REST API
+    await this.fetchUserState(this.authenticatedWallet);
+
+    this.log("Authenticated as:", this.authenticatedWallet);
+    this.emit("authenticated", { wallet: this.authenticatedWallet });
   }
 
   /**
@@ -361,11 +483,13 @@ export class HyperliquidClient {
     this.ensureConnected();
     this.ensureAuthenticated();
 
-    return new Promise((resolve) => {
-      this.socket!.emit("get:userBalance", (balance: number) => {
-        resolve(balance);
-      });
+    const state = await fetchInfoApi(this.options.apiUrl, {
+      type: "clearinghouseState",
+      user: this.authenticatedWallet,
     });
+
+    const accountValue = parseFloat(state?.marginSummary?.accountValue || "0");
+    return accountValue;
   }
 
   /**
@@ -375,27 +499,46 @@ export class HyperliquidClient {
     return this.authenticatedWallet;
   }
 
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
   // UNSUBSCRIBE
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
 
   /**
-   * Unsubscribe from a room
-   * @param room - Room name (e.g., "prices:all", "orderbook:BTC")
+   * Unsubscribe from a specific stream/room
    */
   unsubscribe(room: string): void {
     this.ensureConnected();
-    this.socket!.emit("unsubscribe", { room });
+
+    if (room === "prices:all") {
+      this.activeSubscriptions.allPrices = false;
+      this.sendWs({
+        method: "unsubscribe",
+        subscription: { type: "allMids" },
+      });
+    } else if (room.startsWith("orderbook:")) {
+      const asset = room.split(":")[1];
+      this.activeSubscriptions.orderBooks.delete(asset);
+      this.sendWs({
+        method: "unsubscribe",
+        subscription: { type: "l2Book", coin: asset },
+      });
+    } else if (room.startsWith("trades:")) {
+      const asset = room.split(":")[1];
+      this.activeSubscriptions.trades.delete(asset);
+      this.sendWs({
+        method: "unsubscribe",
+        subscription: { type: "trades", coin: asset },
+      });
+    }
+
     this.log("Unsubscribed from:", room);
+    this.emit("unsubscribed", { room });
   }
 
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
   // EVENT HANDLING
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
 
-  /**
-   * Register an event handler
-   */
   on<T = any>(event: string, handler: (data: T) => void): void {
     if (!this.eventHandlers.has(event)) {
       this.eventHandlers.set(event, new Set());
@@ -403,16 +546,10 @@ export class HyperliquidClient {
     this.eventHandlers.get(event)!.add(handler);
   }
 
-  /**
-   * Remove an event handler
-   */
   off(event: string, handler: (...args: any[]) => void): void {
     this.eventHandlers.get(event)?.delete(handler);
   }
 
-  /**
-   * Remove all handlers for an event
-   */
   removeAllListeners(event?: string): void {
     if (event) {
       this.eventHandlers.delete(event);
@@ -421,128 +558,440 @@ export class HyperliquidClient {
     }
   }
 
-  // ═══════════════════════════════════════════════════════════════════════
-  // PRIVATE METHODS
-  // ═══════════════════════════════════════════════════════════════════════
+  // ═══════════════════════════════════════════════════════════════════════════
+  // PRIVATE WS & DATA HANDLERS
+  // ═══════════════════════════════════════════════════════════════════════════
 
-  private setupDataListeners(): void {
-    if (!this.socket) return;
+  private handleWsMessage(message: any): void {
+    const { channel, data } = message;
 
-    // Price events
-    this.socket.on("prices:snapshot", (prices: PriceData[]) => {
-      this.emit("prices", prices);
-    });
-    this.socket.on("prices:update", (prices: PriceData[]) => {
-      this.emit("prices", prices);
-    });
-    this.socket.on("price:snapshot", (price: PriceData) => {
-      this.emit("price", price);
-    });
-    this.socket.on("price:update", (price: PriceData) => {
-      this.emit("price", price);
-    });
+    // Price updates from allMids
+    if (channel === "allMids" && data?.mids) {
+      const updatedList: PriceData[] = [];
 
-    // Order book events
-    this.socket.on("orderbook:snapshot", (orderBook: OrderBook) => {
-      this.emit("orderbook", orderBook);
-    });
-    this.socket.on("orderbook:update", (orderBook: OrderBook) => {
-      this.emit("orderbook", orderBook);
-    });
+      for (const [symbol, midPriceStr] of Object.entries(data.mids)) {
+        const priceNum = parseFloat(midPriceStr as string);
+        if (isNaN(priceNum)) continue;
 
-    // Trade events
-    this.socket.on(
-      "trades:snapshot",
-      (data: { asset: string; trades: Trade[] }) => {
-        this.emit("trades", data);
+        const assetType = this.getAssetType(symbol);
+        const existing = this.prices.get(symbol) || {
+          symbol,
+          displayName: symbol,
+          type: assetType,
+          price: priceNum,
+          volume24h: 0,
+          high24h: 0,
+          low24h: 0,
+          change24h: 0,
+          changePercent24h: 0,
+          fundingRate: 0,
+          openInterest: 0,
+          lastUpdate: Date.now(),
+        };
+
+        existing.price = priceNum;
+        existing.type = assetType;
+        existing.lastUpdate = Date.now();
+        this.prices.set(symbol, existing);
+
+        updatedList.push(existing);
+
+        if (this.activeSubscriptions.singlePrices.has(symbol)) {
+          this.emit("price", existing);
+        }
       }
-    );
-    this.socket.on(
-      "trades:update",
-      (data: { asset: string; trades: Trade[] }) => {
-        this.emit("trades", data);
+
+      if (this.activeSubscriptions.allPrices) {
+        this.emit("prices", Array.from(this.prices.values()));
       }
-    );
+    }
 
-    // Candle events
-    this.socket.on(
-      "candle:snapshot",
-      (data: { coin: string; interval: string; candles: Candle[] }) => {
-        this.emit("candles", data);
+    // Order book updates from l2Book
+    if (channel === "l2Book" && data) {
+      const { coin, levels } = data;
+      if (coin && levels) {
+        const orderBook = this.processOrderBook(coin, levels);
+        this.orderBooks.set(coin, orderBook);
+        this.emit("orderbook", orderBook);
       }
-    );
-    this.socket.on("candle:update", (candle: Candle) => {
-      this.emit("candle", candle);
-    });
+    }
 
-    // User data events
-    this.socket.on("position:snapshot", (positions: Position[]) => {
-      this.emit("positions", positions);
-    });
-    this.socket.on("position:update", (position: Position) => {
-      this.emit("position", position);
-    });
-    this.socket.on("position:closed", (data: { asset: string }) => {
-      this.emit("positionClosed", data);
-    });
+    // Trade updates from trades
+    if (channel === "trades" && data) {
+      const rawTrades = Array.isArray(data) ? data : data.trades;
+      const coin = data.coin || (rawTrades && rawTrades[0]?.coin);
 
-    this.socket.on("openOrder:snapshot", (orders: OpenOrder[]) => {
-      this.emit("openOrders", orders);
-    });
-    this.socket.on("openOrder:update", (order: OpenOrder) => {
-      this.emit("openOrder", order);
-    });
-    this.socket.on("openOrder:removed", (data: { orderId: string }) => {
-      this.emit("orderRemoved", data);
-    });
+      if (rawTrades && Array.isArray(rawTrades)) {
+        const processedTrades: Trade[] = rawTrades.map((t: any) => ({
+          id: `${t.time || Date.now()}-${t.px}-${t.sz}`,
+          asset: t.coin || coin || "UNKNOWN",
+          displayName: t.coin || coin || "UNKNOWN",
+          type: this.getAssetType(t.coin || coin || ""),
+          price: parseFloat(t.px),
+          size: parseFloat(t.sz),
+          side: t.side === "B" || t.side === "buy" ? "buy" : "sell",
+          value: parseFloat(t.px) * parseFloat(t.sz),
+          timestamp: t.time || Date.now(),
+          hash: t.hash,
+        }));
 
-    this.socket.on("orderHistory:snapshot", (history: OrderHistory[]) => {
-      this.emit("orderHistory", history);
-    });
-    this.socket.on("orderHistory:update", (fill: OrderHistory) => {
-      this.emit("orderFill", fill);
-    });
+        if (coin) {
+          const existing = this.trades.get(coin) || [];
+          this.trades.set(coin, [...processedTrades, ...existing].slice(0, 100));
+          this.emit("trades", { asset: coin, trades: processedTrades });
+        }
+      }
+    }
 
-    this.socket.on("funding:snapshot", (fundings: UserFunding[]) => {
-      this.emit("fundings", fundings);
-    });
-    this.socket.on("funding:update", (funding: UserFunding) => {
-      this.emit("funding", funding);
-    });
+    // Candle updates from candle
+    if (channel === "candle" && data) {
+      const candleObj: Candle = {
+        time: data.t,
+        open: parseFloat(data.o),
+        high: parseFloat(data.h),
+        low: parseFloat(data.l),
+        close: parseFloat(data.c),
+        volume: parseFloat(data.v),
+      };
 
-    this.socket.on("balance:update", (data: { balance: number }) => {
-      this.emit("balance", data.balance);
-    });
+      this.emit("candle", candleObj);
+      this.emit("candles", { coin: data.s, interval: data.i, candles: [candleObj] });
+    }
 
-    // Subscription confirmations
-    this.socket.on("subscribed", (data: { type: string; asset: string }) => {
-      this.emit("subscribed", data);
-    });
-    this.socket.on("unsubscribed", (data: { room: string }) => {
-      this.emit("unsubscribed", data);
-    });
+    // User data updates (webData2 / userEvents)
+    if ((channel === "webData2" || channel === "userEvents") && data) {
+      this.handleUserUpdate(data);
+    }
   }
 
-  private emit(event: string, data?: any): void {
-    const handlers = this.eventHandlers.get(event);
-    if (handlers) {
-      handlers.forEach((handler) => {
-        try {
-          handler(data);
-        } catch (error) {
-          console.error(`Error in ${event} handler:`, error);
+  private processOrderBook(coin: string, levels: any[]): OrderBook {
+    const [rawBids, rawAsks] = levels || [[], []];
+
+    const bids: OrderBookLevel[] = (rawBids || []).slice(0, 20).map((l: any) => ({
+      price: parseFloat(l.px),
+      size: parseFloat(l.sz),
+      total: parseFloat(l.px) * parseFloat(l.sz),
+      orders: l.n || 1,
+    }));
+
+    const asks: OrderBookLevel[] = (rawAsks || []).slice(0, 20).map((l: any) => ({
+      price: parseFloat(l.px),
+      size: parseFloat(l.sz),
+      total: parseFloat(l.px) * parseFloat(l.sz),
+      orders: l.n || 1,
+    }));
+
+    const bestBid = bids[0]?.price || 0;
+    const bestAsk = asks[0]?.price || 0;
+    const midPrice = bestBid && bestAsk ? (bestBid + bestAsk) / 2 : bestBid || bestAsk;
+    const spread = bestAsk && bestBid ? bestAsk - bestBid : 0;
+    const spreadPercent = midPrice > 0 ? (spread / midPrice) * 100 : 0;
+
+    return {
+      asset: coin,
+      displayName: coin,
+      type: this.getAssetType(coin),
+      bids,
+      asks,
+      spread,
+      spreadPercent,
+      midPrice,
+      bestBid,
+      bestAsk,
+      lastUpdate: Date.now(),
+    };
+  }
+
+  private handleUserUpdate(data: any): void {
+    if (data.clearinghouseState) {
+      const state = data.clearinghouseState;
+      const balance = parseFloat(state.marginSummary?.accountValue || "0");
+      this.emit("balance", balance);
+
+      if (state.assetPositions) {
+        const positions: Position[] = state.assetPositions.map((ap: any) => {
+          const pos = ap.position;
+          const szi = parseFloat(pos.szi || "0");
+          const entryPx = parseFloat(pos.entryPx || "0");
+          const positionValue = parseFloat(pos.positionValue || "0");
+          const returnOnEquity = parseFloat(pos.returnOnEquity || "0");
+          const unrealizedPnl = parseFloat(pos.unrealizedPnl || "0");
+
+          return {
+            asset: pos.coin,
+            displayName: pos.coin,
+            side: szi >= 0 ? "long" : "short",
+            size: Math.abs(szi),
+            entryPrice: entryPx,
+            markPrice: entryPx > 0 ? (positionValue / Math.abs(szi)) || entryPx : 0,
+            pnl: unrealizedPnl,
+            pnlPercent: returnOnEquity * 100,
+            leverage: pos.leverage?.value || 1,
+            liquidationPx: parseFloat(pos.liquidationPx || "0") || undefined,
+            timestamp: Date.now(),
+          };
+        });
+
+        this.emit("positions", positions);
+      }
+    }
+  }
+
+  private async fetchUserState(wallet: string): Promise<void> {
+    try {
+      const state = await fetchInfoApi(this.options.apiUrl, {
+        type: "clearinghouseState",
+        user: wallet,
+      });
+
+      this.handleUserUpdate({ clearinghouseState: state });
+    } catch (err: any) {
+      this.log("Failed to fetch user state:", err.message);
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // REST METADATA ENRICHMENT
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  private async fetchMetadata(): Promise<void> {
+    this.log("Fetching REST metadata from Hyperliquid...");
+
+    try {
+      // 1. Fetch Perpetual metadata & asset contexts
+      const perpData = await fetchInfoApi(this.options.apiUrl, {
+        type: "metaAndAssetCtxs",
+      });
+
+      if (Array.isArray(perpData) && perpData.length >= 2) {
+        const [meta, ctxs] = perpData;
+
+        meta.universe?.forEach((asset: any, index: number) => {
+          const symbol = asset.name;
+          const ctx = ctxs[index];
+
+          this.assetTypes.set(symbol, "perp");
+
+          const existing = this.prices.get(symbol) || {
+            symbol,
+            displayName: symbol,
+            type: "perp" as const,
+            price: 0,
+            volume24h: 0,
+            high24h: 0,
+            low24h: 0,
+            change24h: 0,
+            changePercent24h: 0,
+            fundingRate: 0,
+            openInterest: 0,
+            maxLeverage: asset.maxLeverage,
+            lastUpdate: Date.now(),
+          };
+
+          existing.type = "perp";
+          existing.maxLeverage = asset.maxLeverage;
+
+          if (ctx) {
+            existing.volume24h = parseFloat(ctx.dayNtlVlm || "0");
+            existing.openInterest =
+              parseFloat(ctx.openInterest || "0") * parseFloat(ctx.markPx || "0");
+            existing.fundingRate = parseFloat(ctx.funding || "0") * 100;
+
+            const prevPrice = parseFloat(ctx.prevDayPx || "0");
+            const markPrice = parseFloat(ctx.markPx || "0");
+            if (prevPrice > 0 && markPrice > 0) {
+              existing.change24h = markPrice - prevPrice;
+              existing.changePercent24h =
+                ((markPrice - prevPrice) / prevPrice) * 100;
+            }
+
+            if (markPrice > 0 && existing.price === 0) {
+              existing.price = markPrice;
+            }
+          }
+
+          existing.lastUpdate = Date.now();
+          this.prices.set(symbol, existing);
+        });
+      }
+
+      // 2. Fetch Spot metadata & asset contexts
+      try {
+        const spotMeta = await fetchInfoApi(this.options.apiUrl, {
+          type: "spotMeta",
+        });
+
+        this.spotTokens.clear();
+        spotMeta?.tokens?.forEach((token: any) => {
+          if (token.name && token.index !== undefined) {
+            this.spotTokens.set(token.index, {
+              name: token.name,
+              szDecimals: token.szDecimals ?? 6,
+            });
+          }
+        });
+
+        const spotCtxData = await fetchInfoApi(this.options.apiUrl, {
+          type: "spotMetaAndAssetCtxs",
+        });
+
+        if (Array.isArray(spotCtxData) && spotCtxData.length >= 2) {
+          const [spotMetaInfo, spotCtxs] = spotCtxData;
+
+          spotMetaInfo.universe?.forEach((pair: any, index: number) => {
+            const base = this.spotTokens.get(pair.tokens[0]);
+            const quote = this.spotTokens.get(pair.tokens[1]);
+            if (!base || !quote) return;
+
+            const displayName = `${base.name}/${quote.name}`;
+            const symbol = pair.name || displayName;
+            const ctx = spotCtxs[index];
+
+            this.assetTypes.set(symbol, "spot");
+
+            const existing = this.prices.get(symbol) || {
+              symbol,
+              displayName,
+              type: "spot" as const,
+              price: 0,
+              volume24h: 0,
+              high24h: 0,
+              low24h: 0,
+              change24h: 0,
+              changePercent24h: 0,
+              fundingRate: 0,
+              openInterest: 0,
+              lastUpdate: Date.now(),
+            };
+
+            existing.type = "spot";
+            existing.displayName = displayName;
+
+            if (ctx) {
+              existing.volume24h = parseFloat(ctx.dayNtlVlm || "0");
+              const prevPrice = parseFloat(ctx.prevDayPx || "0");
+              const markPrice = parseFloat(ctx.midPx || ctx.markPx || "0");
+              if (prevPrice > 0 && markPrice > 0) {
+                existing.change24h = markPrice - prevPrice;
+                existing.changePercent24h =
+                  ((markPrice - prevPrice) / prevPrice) * 100;
+              }
+
+              if (markPrice > 0 && existing.price === 0) {
+                existing.price = markPrice;
+              }
+            }
+
+            existing.lastUpdate = Date.now();
+            this.prices.set(symbol, existing);
+          });
         }
+      } catch (spotErr: any) {
+        this.log("Spot metadata not available on this network:", spotErr.message);
+      }
+
+      this.log(`Loaded metadata for ${this.prices.size} assets`);
+    } catch (err: any) {
+      this.log("Failed to fetch metadata:", err.message);
+    }
+  }
+
+  private getAssetType(symbol: string): "perp" | "spot" {
+    if (this.assetTypes.has(symbol)) {
+      return this.assetTypes.get(symbol)!;
+    }
+    return symbol.includes("/") || symbol.startsWith("@") ? "spot" : "perp";
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // RECONNECTION & RE-HYDRATION
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  private rehydrateSubscriptions(): void {
+    this.log("Re-hydrating active subscriptions...");
+
+    if (this.activeSubscriptions.allPrices) {
+      this.sendWs({
+        method: "subscribe",
+        subscription: { type: "allMids" },
+      });
+    }
+
+    this.activeSubscriptions.orderBooks.forEach((asset) => {
+      this.sendWs({
+        method: "subscribe",
+        subscription: { type: "l2Book", coin: asset },
+      });
+    });
+
+    this.activeSubscriptions.trades.forEach((asset) => {
+      this.sendWs({
+        method: "subscribe",
+        subscription: { type: "trades", coin: asset },
+      });
+    });
+
+    this.activeSubscriptions.candles.forEach((interval, asset) => {
+      this.sendWs({
+        method: "subscribe",
+        subscription: { type: "candle", coin: asset, interval },
+      });
+    });
+
+    if (this.activeSubscriptions.userEvents && this.authenticatedWallet) {
+      this.sendWs({
+        method: "subscribe",
+        subscription: { type: "userEvents", user: this.authenticatedWallet },
+      });
+      this.sendWs({
+        method: "subscribe",
+        subscription: { type: "webData2", user: this.authenticatedWallet },
       });
     }
   }
 
-  private setState(state: ConnectionState): void {
-    this.state = state;
-    this.emit("stateChange", state);
+  private sendWs(payload: object): void {
+    if (this.socket && this.state === "connected") {
+      try {
+        const json = JSON.stringify(payload);
+        this.socket.send(json);
+      } catch (err: any) {
+        this.log("Send WS error:", err.message);
+      }
+    }
   }
 
-  private handleConnectionError(error: Error): void {
-    this.emit("error", { code: "CONNECTION_ERROR", message: error.message });
+  private startPingInterval(): void {
+    this.stopPingInterval();
+    this.pingInterval = setInterval(() => {
+      this.sendWs({ method: "ping" });
+    }, 30000);
+  }
+
+  private stopPingInterval(): void {
+    if (this.pingInterval) {
+      clearInterval(this.pingInterval);
+      this.pingInterval = null;
+    }
+  }
+
+  private startMetadataRefresh(): void {
+    this.stopMetadataRefresh();
+    this.metadataTimer = setInterval(() => {
+      this.fetchMetadata().catch(() => {});
+    }, 30000);
+  }
+
+  private stopMetadataRefresh(): void {
+    if (this.metadataTimer) {
+      clearInterval(this.metadataTimer);
+      this.metadataTimer = null;
+    }
+  }
+
+  private handleConnectionError(error: any): void {
+    const msg = error?.message || "Connection error";
+    this.emit("error", { code: "CONNECTION_ERROR", message: msg });
 
     if (this.options.autoReconnect) {
       this.scheduleReconnect();
@@ -555,10 +1004,7 @@ export class HyperliquidClient {
     this.setState("disconnected");
     this.emit("disconnected", { reason });
 
-    if (
-      this.options.autoReconnect &&
-      reason !== "io client disconnect" // Don't reconnect if user called disconnect()
-    ) {
+    if (this.options.autoReconnect) {
       this.scheduleReconnect();
     }
   }
@@ -596,7 +1042,7 @@ export class HyperliquidClient {
   }
 
   private ensureConnected(): void {
-    if (!this.socket || this.state !== "connected") {
+    if (this.state !== "connected") {
       throw new Error("Not connected. Call connect() first.");
     }
   }
@@ -605,6 +1051,24 @@ export class HyperliquidClient {
     if (!this.authenticatedWallet) {
       throw new Error("Not authenticated. Call authenticate(wallet) first.");
     }
+  }
+
+  private emit(event: string, data?: any): void {
+    const handlers = this.eventHandlers.get(event);
+    if (handlers) {
+      handlers.forEach((handler) => {
+        try {
+          handler(data);
+        } catch (error) {
+          console.error(`Error in ${event} handler:`, error);
+        }
+      });
+    }
+  }
+
+  private setState(state: ConnectionState): void {
+    this.state = state;
+    this.emit("stateChange", state);
   }
 
   private log(...args: any[]): void {
